@@ -8,6 +8,22 @@ use crate::{
     wasmi::{bindings::*, vm::VMExceptionRef},
 };
 
+/// Prefix of the trap message that carries the address of a user error.
+const USER_ERROR_MARKER: &str = "🐛";
+
+/// Reads the user error address out of a trap message that `into_wasm_trap`
+/// built. `wasm_trap_message` returns the `Debug` form of the wasmi error, for
+/// example `Error { kind: Message("🐛0x7f…") }`, so the marker is searched
+/// for, not expected at the start.
+fn user_error_address(message: &str) -> Option<usize> {
+    let rest = &message[message.find(USER_ERROR_MARKER)? + USER_ERROR_MARKER.len()..];
+    let rest = rest.strip_prefix("0x")?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_hexdigit())
+        .unwrap_or(rest.len());
+    usize::from_str_radix(&rest[..end], 16).ok()
+}
+
 #[derive(Debug)]
 enum InnerTrap {
     User(Box<dyn Error + Send + Sync>),
@@ -69,17 +85,20 @@ impl Trap {
         match self.inner {
             InnerTrap::CApi(t) => t,
             InnerTrap::User(err) => {
-                let err_ptr = Box::leak(Box::new(err));
+                let err_ptr = Box::into_raw(Box::new(err));
                 let mut data = unsafe { std::mem::zeroed() };
-                // let x = format!("")
-                let s1 = format!("🐛{err_ptr:p}");
-                let _s = s1.into_bytes().into_boxed_slice();
+                // `wasm_trap_new` requires a NUL-terminated message. Without the
+                // NUL it panics, and because it is an `extern "C"` function the
+                // panic cannot unwind and the process aborts.
+                let message = format!("{USER_ERROR_MARKER}{err_ptr:p}\0").into_bytes();
                 unsafe {
-                    wasm_byte_vec_new(&mut data, _s.len(), _s.as_ptr() as _);
+                    // `wasm_byte_vec_new` copies the bytes.
+                    wasm_byte_vec_new(&mut data, message.len(), message.as_ptr() as _);
                 }
-                std::mem::forget(_s);
                 let store = store.as_store_mut();
-                unsafe { wasm_trap_new(store.inner.store.as_wasmi().inner, &data) }
+                let trap = unsafe { wasm_trap_new(store.inner.store.as_wasmi().inner, &data) };
+                unsafe { wasm_byte_vec_delete(&mut data) };
+                trap
             }
         }
     }
@@ -104,16 +123,15 @@ impl From<*mut wasm_trap_t> for Trap {
                 .unwrap()
         };
 
-        if message.starts_with("Exception: 🐛") {
-            let ptr_str = message.replace("Exception: 🐛", "");
-            let ptr: Box<dyn Error + Send + Sync + 'static> = unsafe {
-                let r = ptr_str.trim_start_matches("0x");
-                std::ptr::read(usize::from_str_radix(r, 16).unwrap()
-                    as *const Box<dyn Error + Send + Sync + 'static>)
+        if let Some(addr) = user_error_address(message) {
+            // The address was written by `into_wasm_trap` from `Box::into_raw`,
+            // and each trap is read back once, so this takes ownership once.
+            let err: Box<dyn Error + Send + Sync + 'static> = unsafe {
+                *Box::from_raw(addr as *mut Box<dyn Error + Send + Sync + 'static>)
             };
 
             Self {
-                inner: InnerTrap::User(ptr),
+                inner: InnerTrap::User(err),
             }
         } else {
             Self {
@@ -179,5 +197,26 @@ impl From<Trap> for crate::RuntimeError {
         }
 
         Self::new_from_source(crate::BackendTrap::Wasmi(trap), vec![], None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::user_error_address;
+
+    #[test]
+    fn reads_the_address_from_the_debug_form() {
+        assert_eq!(
+            user_error_address("Error { kind: Message(\"🐛0x7f00dead\") }"),
+            Some(0x7f00dead)
+        );
+        assert_eq!(user_error_address("🐛0x10"), Some(0x10));
+    }
+
+    #[test]
+    fn ignores_other_messages() {
+        assert_eq!(user_error_address("Error { kind: TrapCode(UnreachableCodeReached) }"), None);
+        assert_eq!(user_error_address("🐛"), None);
+        assert_eq!(user_error_address("🐛0x"), None);
     }
 }

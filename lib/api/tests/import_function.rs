@@ -157,3 +157,68 @@ fn back_and_forth_with_imports() -> Result<()> {
 
     Ok(())
 }
+
+/// A host function that returns an error must give the caller a trap that
+/// carries that error. On the wasmi backend the error was passed to
+/// `wasm_trap_new` with no trailing NUL byte, which panics inside an
+/// `extern "C"` function and aborts the process.
+#[universal_test]
+fn host_function_error_reaches_the_caller() -> Result<()> {
+    #[derive(Debug)]
+    struct HostFailure(&'static str);
+    impl std::fmt::Display for HostFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "host failure: {}", self.0)
+        }
+    }
+    impl std::error::Error for HostFailure {}
+
+    let mut store = Store::default();
+    let module = Module::new(
+        &store,
+        br#"(module
+            (func $fail (import "env" "fail") (result i32))
+            (func (export "run") (result i32)
+                (call $fail)
+            )
+        )"#,
+    )?;
+
+    fn fail() -> Result<i32, RuntimeError> {
+        Err(RuntimeError::user(Box::new(HostFailure("typed"))))
+    }
+
+    let fail_dynamic = Function::new(
+        &mut store,
+        FunctionType::new(vec![], vec![Type::I32]),
+        |_args| Err(RuntimeError::user(Box::new(HostFailure("dynamic")))),
+    );
+
+    for (name, import) in [
+        ("typed", Function::new_typed(&mut store, fail)),
+        ("dynamic", fail_dynamic),
+    ] {
+        let import_object = imports! {
+            "env" => {
+                "fail" => import,
+            }
+        };
+        let instance = Instance::new(&mut store, &module, &import_object)?;
+
+        let typed: TypedFunction<(), i32> = instance.exports.get_typed_function(&store, "run")?;
+        let err = typed.call(&mut store).unwrap_err();
+        let failure = err.downcast::<HostFailure>().unwrap_or_else(|e| {
+            panic!("{name}: typed call: expected HostFailure, got {e:?}")
+        });
+        assert_eq!(failure.0, name);
+
+        let run = instance.exports.get_function("run")?;
+        let err = run.call(&mut store, &[]).unwrap_err();
+        let failure = err.downcast::<HostFailure>().unwrap_or_else(|e| {
+            panic!("{name}: dynamic call: expected HostFailure, got {e:?}")
+        });
+        assert_eq!(failure.0, name);
+    }
+
+    Ok(())
+}
