@@ -222,3 +222,29 @@ fn host_function_error_reaches_the_caller() -> Result<()> {
 
     Ok(())
 }
+
+/// A trap raised by the guest itself must format. Holochain turns every such
+/// trap into a string. On the wasmi backend this reads the wasm-c-api trap
+/// message, which once went through a pointer to a dead stack slot.
+#[universal_test]
+fn guest_trap_formats() -> Result<()> {
+    let mut store = Store::default();
+    let module = Module::new(
+        &store,
+        br#"(module
+            (func (export "run")
+                unreachable
+            )
+        )"#,
+    )?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<(), ()> = instance.exports.get_typed_function(&store, "run")?;
+    for _ in 0..3 {
+        let message = run.call(&mut store).unwrap_err().to_string();
+        assert!(
+            message.to_lowercase().contains("unreachable"),
+            "unexpected trap message: {message}"
+        );
+    }
+    Ok(())
+}

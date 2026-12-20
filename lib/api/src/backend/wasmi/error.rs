@@ -1,7 +1,4 @@
-use std::{
-    error::Error,
-    ffi::{CStr, c_char},
-};
+use std::error::Error;
 
 use crate::{
     AsStoreMut,
@@ -12,16 +9,38 @@ use crate::{
 const USER_ERROR_MARKER: &str = "🐛";
 
 /// Reads the user error address out of a trap message that `into_wasm_trap`
-/// built. `wasm_trap_message` returns the `Debug` form of the wasmi error, for
-/// example `Error { kind: Message("🐛0x7f…") }`, so the marker is searched
-/// for, not expected at the start.
+/// built. `wasm_trap_message` returns the `Debug` form of the wasmi error,
+/// `Error { kind: Message("🐛0x7f…") }`. Only that exact form is accepted, so
+/// a message with other text around the marker is never read as an address.
 fn user_error_address(message: &str) -> Option<usize> {
-    let rest = &message[message.find(USER_ERROR_MARKER)? + USER_ERROR_MARKER.len()..];
-    let rest = rest.strip_prefix("0x")?;
-    let end = rest
-        .find(|c: char| !c.is_ascii_hexdigit())
-        .unwrap_or(rest.len());
-    usize::from_str_radix(&rest[..end], 16).ok()
+    let hex = message
+        .strip_prefix("Error { kind: Message(\"")?
+        .strip_suffix("\") }")?
+        .strip_prefix(USER_ERROR_MARKER)?
+        .strip_prefix("0x")?;
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    usize::from_str_radix(hex, 16).ok()
+}
+
+/// The message of a wasm-c-api trap, as `wasm_trap_message` returns it.
+fn trap_message(trap: *const wasm_trap_t) -> String {
+    let mut vec: wasm_byte_vec_t = Default::default();
+    unsafe {
+        wasm_byte_vec_new_empty(&mut vec);
+        wasm_trap_message(trap, &mut vec);
+    }
+    let message = if vec.data.is_null() || vec.size == 0 {
+        String::new()
+    } else {
+        // `wasm_trap_message` ends the message with a NUL byte.
+        let bytes = unsafe { std::slice::from_raw_parts(vec.data as *const u8, vec.size) };
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    unsafe { wasm_byte_vec_delete(&mut vec) };
+    message
 }
 
 #[derive(Debug)]
@@ -114,21 +133,16 @@ impl Trap {
 
 impl From<*mut wasm_trap_t> for Trap {
     fn from(value: *mut wasm_trap_t) -> Self {
-        let message = unsafe {
-            let mut message = std::mem::zeroed();
-            wasm_trap_message(value, &mut message);
+        let message = trap_message(value);
 
-            CStr::from_ptr(message.data as *const c_char)
-                .to_str()
-                .unwrap()
-        };
-
-        if let Some(addr) = user_error_address(message) {
+        if let Some(addr) = user_error_address(&message) {
             // The address was written by `into_wasm_trap` from `Box::into_raw`,
             // and each trap is read back once, so this takes ownership once.
             let err: Box<dyn Error + Send + Sync + 'static> = unsafe {
                 *Box::from_raw(addr as *mut Box<dyn Error + Send + Sync + 'static>)
             };
+            // The trap carried only the address. No caller uses it after this.
+            unsafe { wasm_trap_delete(value) };
 
             Self {
                 inner: InnerTrap::User(err),
@@ -154,18 +168,7 @@ impl std::fmt::Display for Trap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
             InnerTrap::User(e) => write!(f, "{e}"),
-            InnerTrap::CApi(value) => {
-                // let message: wasm_message_t;
-                // wasm_trap_message(value, &mut message);
-                let mut out = unsafe {
-                    let mut vec: wasm_byte_vec_t = Default::default();
-                    wasm_byte_vec_new_empty(&mut vec);
-                    &mut vec as *mut _
-                };
-                unsafe { wasm_trap_message(*value, out) };
-                let cstr = unsafe { CStr::from_ptr((*out).data) };
-                write!(f, "wasm-c-api trap: {}", cstr.to_str().unwrap())
-            }
+            InnerTrap::CApi(value) => write!(f, "wasm-c-api trap: {}", trap_message(*value)),
         }
     }
 }
@@ -174,18 +177,7 @@ impl std::fmt::Debug for Trap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
             InnerTrap::User(e) => write!(f, "{e}"),
-            InnerTrap::CApi(value) => {
-                // let message: wasm_message_t;
-                // wasm_trap_message(value, &mut message);
-                let mut out = unsafe {
-                    let mut vec: wasm_byte_vec_t = Default::default();
-                    wasm_byte_vec_new_empty(&mut vec);
-                    &mut vec as *mut _
-                };
-                unsafe { wasm_trap_message(*value, out) };
-                let cstr = unsafe { CStr::from_ptr((*out).data) };
-                write!(f, "wasm-c-api trap: {}", cstr.to_str().unwrap())
-            }
+            InnerTrap::CApi(value) => write!(f, "wasm-c-api trap: {}", trap_message(*value)),
         }
     }
 }
@@ -210,13 +202,15 @@ mod tests {
             user_error_address("Error { kind: Message(\"🐛0x7f00dead\") }"),
             Some(0x7f00dead)
         );
-        assert_eq!(user_error_address("🐛0x10"), Some(0x10));
     }
 
     #[test]
     fn ignores_other_messages() {
         assert_eq!(user_error_address("Error { kind: TrapCode(UnreachableCodeReached) }"), None);
-        assert_eq!(user_error_address("🐛"), None);
-        assert_eq!(user_error_address("🐛0x"), None);
+        assert_eq!(user_error_address("Error { kind: Message(\"🐛0x\") }"), None);
+        // Other text around the marker is not an address.
+        assert_eq!(user_error_address("🐛0x10"), None);
+        assert_eq!(user_error_address("Error { kind: Message(\"x🐛0x10\") }"), None);
+        assert_eq!(user_error_address("Error { kind: Message(\"🐛0x10 y\") }"), None);
     }
 }
