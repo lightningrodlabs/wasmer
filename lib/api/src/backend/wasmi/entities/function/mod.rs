@@ -53,6 +53,14 @@ pub(crate) struct FunctionCallbackEnv<'a, F> {
     pub(crate) env_handle: Option<StoreHandle<VMFunctionEnvironment>>,
 }
 
+/// Frees a host function's callback env. The C API runs it when the wasmi
+/// store that holds the function is freed, so the closure (and whatever it
+/// captured) lives exactly as long as the store. Dropping the env drops the
+/// closure only: `store` is a reference and `env_handle` an id.
+unsafe extern "C" fn drop_callback_env<F>(env: *mut std::ffi::c_void) {
+    drop(unsafe { Box::from_raw(env as *mut FunctionCallbackEnv<'static, F>) });
+}
+
 impl<'a, F> std::fmt::Debug for FunctionCallbackEnv<'a, F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FunctionCallbackEnv")
@@ -144,10 +152,12 @@ impl Function {
                 wasm_functype,
                 Some(callback),
                 callback_env as *mut _ as _,
-                None,
+                Some(drop_callback_env::<F>),
             )
         };
 
+        // The C API copies the type; the boxed one is ours to free.
+        unsafe { wasm_functype_delete(wasm_functype) };
         if wasm_function.is_null() {
             panic!("failed when creating new typed function");
         }
@@ -220,10 +230,12 @@ impl Function {
                 wasm_functype,
                 Some(callback),
                 callback_env as _,
-                None,
+                Some(drop_callback_env::<F>),
             )
         };
 
+        // The C API copies the type; the boxed one is ours to free.
+        unsafe { wasm_functype_delete(wasm_functype) };
         if wasm_function.is_null() {
             panic!("failed when creating new typed function");
         }
@@ -304,10 +316,12 @@ impl Function {
                 wasm_functype,
                 Some(callback),
                 callback_env as _,
-                None,
+                Some(drop_callback_env::<F>),
             )
         };
 
+        // The C API copies the type; the boxed one is ours to free.
+        unsafe { wasm_functype_delete(wasm_functype) };
         if wasm_function.is_null() {
             panic!("failed when creating new typed function");
         }

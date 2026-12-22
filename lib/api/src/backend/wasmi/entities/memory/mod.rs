@@ -65,7 +65,18 @@ impl Memory {
         Ok(Self { handle: c_memory })
     }
 
+    /// Takes `memory`, a handle from `try_clone` or `try_copy`: the new store
+    /// deletes it when it drops.
     pub fn new_from_existing(new_store: &mut impl AsStoreMut, memory: VMMemory) -> Self {
+        if !memory.is_null() {
+            new_store
+                .as_store_mut()
+                .inner
+                .store
+                .as_wasmi()
+                .handles
+                .adopt(unsafe { wasm_memory_as_extern(memory) });
+        }
         Self { handle: memory }
     }
 
@@ -174,8 +185,17 @@ impl Memory {
 
     /// Cloning memory will create another reference to the same memory that
     /// can be put into a new store
+    ///
+    /// The result is a handle of its own, not the one this memory's store
+    /// owns, so it stays valid after that store drops. Pass it to
+    /// `new_from_existing`, whose store then deletes it.
     pub fn try_clone(&self, _store: &impl AsStoreRef) -> Result<VMMemory, MemoryError> {
-        Ok(self.handle)
+        let res = unsafe { wasm_memory_copy(self.handle) };
+        if res.is_null() {
+            Err(MemoryError::Generic("memory clone failed".to_owned()))
+        } else {
+            Ok(res)
+        }
     }
 
     /// Copying the memory will actually copy all the bytes in the memory to
@@ -185,13 +205,8 @@ impl Memory {
         if res.is_null() {
             Err(MemoryError::Generic("memory copy failed".to_owned()))
         } else {
-            store
-                .as_store_ref()
-                .inner
-                .store
-                .as_wasmi()
-                .handles
-                .adopt(unsafe { wasm_memory_as_extern(res) });
+            // Not adopted here: `new_from_existing` adopts it into the store
+            // it is put into.
             Ok(res)
         }
     }

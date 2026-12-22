@@ -102,6 +102,9 @@ impl InstanceHandle {
             })
             .collect();
 
+        // The export types were read above; free their vector.
+        unsafe { wasm_exporttype_vec_delete(&mut exports) };
+
         let mut exports = Exports::new();
 
         for e in module_exports {

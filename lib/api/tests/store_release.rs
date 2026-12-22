@@ -12,6 +12,7 @@
 //! its own test binary and holds one test only.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use wasmer::*;
@@ -57,14 +58,36 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 /// 16 pages: 1 MiB of linear memory for each instance.
 const MEMORY_PAGES: u32 = 16;
 const MIB: isize = 1024 * 1024;
+/// Host function imports per instance. Holochain's coordinator zomes import
+/// about 80; each import's closure holds the ribosome and the function name.
+const HOST_FUNCTIONS: usize = 40;
 
-/// One zome call the way Holochain makes it: a new store, an instance with a
-/// host function import, a call through an export that reaches the host,
-/// a read of the exported memory, and then everything is dropped.
-fn one_call(engine: &Engine, module: &Module) {
+struct HostEnv;
+
+/// One zome call the way Holochain makes it: a new store, an instance whose
+/// host function imports are closures over shared state, a call through an
+/// export that reaches the host, a read of the exported memory, and then
+/// everything is dropped.
+fn one_call(engine: &Engine, module: &Module, shared: &Arc<Vec<u8>>) {
     let mut store = Store::new(engine.clone());
-    let host = Function::new_typed(&mut store, |x: i32| x + 1);
-    let imports = imports! { "env" => { "host" => host } };
+    let env = FunctionEnv::new(&mut store, HostEnv);
+    let mut namespace = Exports::new();
+    for i in 0..HOST_FUNCTIONS {
+        let name = format!("host_{i}");
+        let shared = shared.clone();
+        let label = name.clone();
+        let host = Function::new_typed_with_env(
+            &mut store,
+            &env,
+            move |_env: FunctionEnvMut<HostEnv>, x: i32| -> i32 {
+                let _ = (&shared, &label);
+                x + 1
+            },
+        );
+        namespace.insert(name, host);
+    }
+    let mut imports = Imports::new();
+    imports.register_namespace("env", namespace);
     let instance = Instance::new(&mut store, module, &imports).expect("instantiate");
     let run = instance
         .exports
@@ -84,31 +107,42 @@ fn one_call(engine: &Engine, module: &Module) {
 #[test]
 fn dropping_a_store_frees_its_instances() {
     let engine = Engine::default();
-    let wat = format!(
-        r#"(module
-  (import "env" "host" (func $host (param i32) (result i32)))
-  (memory (export "memory") {MEMORY_PAGES})
+    let mut wat = String::from("(module\n");
+    for i in 0..HOST_FUNCTIONS {
+        wat +=
+            &format!("  (import \"env\" \"host_{i}\" (func $host_{i} (param i32) (result i32)))\n");
+    }
+    wat += &format!(
+        r#"  (memory (export "memory") {MEMORY_PAGES})
   (func (export "run") (param i32) (result i32)
     local.get 0
-    call $host))"#
+    call $host_0))"#
     );
     let module = Module::new(&Store::new(engine.clone()), wat).expect("compile");
+    let shared = Arc::new(vec![0u8; 16]);
 
     // The first calls may fill caches that stay. Measure after them.
-    one_call(&engine, &module);
-    one_call(&engine, &module);
+    one_call(&engine, &module, &shared);
+    one_call(&engine, &module, &shared);
     let before = LIVE_BYTES.load(Ordering::SeqCst);
 
     const CALLS: isize = 50;
     for _ in 0..CALLS {
-        one_call(&engine, &module);
+        one_call(&engine, &module, &shared);
     }
     let kept = LIVE_BYTES.load(Ordering::SeqCst) - before;
 
-    // A leak keeps at least the linear memory of every call: 50 MiB here.
+    // Every host closure is dropped with its store.
+    assert_eq!(
+        Arc::strong_count(&shared),
+        1,
+        "host function closures outlived their stores"
+    );
+    // A leaked store keeps the linear memory of every call (50 MiB here); a
+    // leaked closure or export vector keeps hundreds of bytes per call.
     assert!(
-        kept < MIB,
-        "{CALLS} calls kept {kept} bytes ({} MiB); each dropped store must free its instance",
+        kept < CALLS * 256,
+        "{CALLS} calls kept {kept} bytes ({} MiB); each dropped store must free what its instances hold",
         kept / MIB
     );
 }
