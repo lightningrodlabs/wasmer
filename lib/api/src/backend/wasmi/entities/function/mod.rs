@@ -127,6 +127,7 @@ impl Function {
 
         let mut store = store.as_store_mut();
         let inner = store.inner.store.as_wasmi().inner;
+        let handles = store.inner.store.as_wasmi().handles.clone();
 
         let callback: CCallback = make_fn_callback(&func, param_types.len());
 
@@ -150,6 +151,7 @@ impl Function {
         if wasm_function.is_null() {
             panic!("failed when creating new typed function");
         }
+        handles.adopt(unsafe { wasm_func_as_extern(wasm_function) });
 
         Self {
             handle: wasm_function,
@@ -196,6 +198,7 @@ impl Function {
 
         let mut store = store.as_store_mut();
         let inner = store.inner.store.as_wasmi().inner;
+        let handles = store.inner.store.as_wasmi().handles.clone();
 
         let callback: CCallback = unsafe {
             std::mem::transmute(
@@ -224,6 +227,7 @@ impl Function {
         if wasm_function.is_null() {
             panic!("failed when creating new typed function");
         }
+        handles.adopt(unsafe { wasm_func_as_extern(wasm_function) });
 
         Self {
             handle: wasm_function,
@@ -278,6 +282,7 @@ impl Function {
 
         let mut store = store.as_store_mut();
         let inner = store.inner.store.as_wasmi().inner;
+        let handles = store.inner.store.as_wasmi().handles.clone();
 
         let callback: CCallback = unsafe {
             std::mem::transmute(
@@ -306,6 +311,7 @@ impl Function {
         if wasm_function.is_null() {
             panic!("failed when creating new typed function");
         }
+        handles.adopt(unsafe { wasm_func_as_extern(wasm_function) });
 
         Self {
             handle: wasm_function,

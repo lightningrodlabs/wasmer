@@ -30,19 +30,18 @@ impl InstanceHandle {
         //}
 
         let mut trap: *mut wasm_trap_t = std::ptr::null_mut() as _;
-        let externs: Vec<_> = externs.into_iter().map(|v| v.into_wasmi()).collect();
+        let mut externs: Vec<*mut wasm_extern_t> =
+            externs.into_iter().map(|v| v.into_wasmi()).collect();
 
-        let instance = unsafe {
-            let mut imports = unsafe {
-                let mut vec = Default::default();
-                wasm_extern_vec_new(&mut vec, externs.len(), externs.as_ptr());
-                vec
-            };
-
-            std::mem::forget(externs);
-
-            wasm_instance_new(store, module, &mut imports, &mut trap)
+        // `wasm_instance_new` only reads the imports. The vector borrows
+        // `externs`, whose handles stay owned by the store that created them,
+        // so neither the array nor the handles are given away here.
+        let imports = wasm_extern_vec_t {
+            size: externs.len(),
+            data: externs.as_mut_ptr(),
         };
+        let instance = unsafe { wasm_instance_new(store, module, &imports, &mut trap) };
+        drop(externs);
 
         if instance.is_null() {
             let trap = Trap::from(trap);
@@ -59,9 +58,24 @@ impl InstanceHandle {
             vec
         };
 
-        let c_api_externs: &[*mut wasm_extern_t] =
-            unsafe { std::slice::from_raw_parts(c_api_externs.data, c_api_externs.size) };
-        let c_api_externs = c_api_externs.to_vec();
+        // `wasm_instance_exports` returns new handles. The store takes them,
+        // and the array is freed with its slots emptied, so that
+        // `wasm_extern_vec_delete` frees the array only.
+        let c_api_externs: Vec<*mut wasm_extern_t> = unsafe {
+            let slots = std::slice::from_raw_parts_mut(c_api_externs.data, c_api_externs.size);
+            let taken: Vec<_> = slots
+                .iter_mut()
+                .map(|slot| std::mem::replace(slot, std::ptr::null_mut()))
+                .collect();
+            wasm_extern_vec_delete(&mut c_api_externs);
+            taken
+        };
+        {
+            let handles = &store.as_store_ref().inner.store.as_wasmi().handles;
+            for handle in &c_api_externs {
+                handles.adopt(*handle);
+            }
+        }
         let mut exports = unsafe {
             let mut vec = Default::default();
             wasm_module_exports(module.as_wasmi().handle.inner, &mut vec);

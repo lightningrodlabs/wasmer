@@ -57,15 +57,22 @@ impl Global {
         let wasmi_global_type =
             unsafe { wasm_globaltype_new(wasm_valtype_new(wasmi_type), wasmi_mutability) };
 
-        Ok(Self {
-            handle: unsafe {
-                wasm_global_new(
-                    store.inner.store.as_wasmi().inner,
-                    wasmi_global_type,
-                    &wasmi_value,
-                )
-            },
-        })
+        let handle = unsafe {
+            wasm_global_new(
+                store.inner.store.as_wasmi().inner,
+                wasmi_global_type,
+                &wasmi_value,
+            )
+        };
+        if !handle.is_null() {
+            store
+                .inner
+                .store
+                .as_wasmi()
+                .handles
+                .adopt(unsafe { wasm_global_as_extern(handle) });
+        }
+        Ok(Self { handle })
     }
 
     pub fn ty(&self, _store: &impl AsStoreRef) -> GlobalType {

@@ -53,6 +53,14 @@ impl Memory {
         let mut store = store.as_store_mut();
         let inner = store.inner.store.as_wasmi().inner;
         let c_memory = unsafe { wasm_memory_new(inner, memorytype) };
+        if !c_memory.is_null() {
+            store
+                .inner
+                .store
+                .as_wasmi()
+                .handles
+                .adopt(unsafe { wasm_memory_as_extern(c_memory) });
+        }
 
         Ok(Self { handle: c_memory })
     }
@@ -177,6 +185,13 @@ impl Memory {
         if res.is_null() {
             Err(MemoryError::Generic("memory copy failed".to_owned()))
         } else {
+            store
+                .as_store_ref()
+                .inner
+                .store
+                .as_wasmi()
+                .handles
+                .adopt(unsafe { wasm_memory_as_extern(res) });
             Ok(res)
         }
     }

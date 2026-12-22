@@ -43,15 +43,22 @@ impl Table {
         let wasm_tablety = Self::type_to_wasmi(ty);
         let init: wasm_val_t = init.into_cv();
 
-        Ok(Self {
-            handle: unsafe {
-                wasm_table_new(
-                    store_mut.inner.store.as_wasmi().inner,
-                    wasm_tablety,
-                    init.of.ref_,
-                )
-            },
-        })
+        let handle = unsafe {
+            wasm_table_new(
+                store_mut.inner.store.as_wasmi().inner,
+                wasm_tablety,
+                init.of.ref_,
+            )
+        };
+        if !handle.is_null() {
+            store_mut
+                .inner
+                .store
+                .as_wasmi()
+                .handles
+                .adopt(unsafe { wasm_table_as_extern(handle) });
+        }
+        Ok(Self { handle })
     }
 
     pub fn to_vm_extern(&self) -> VMExtern {
